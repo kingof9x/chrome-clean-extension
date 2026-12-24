@@ -45,3 +45,6 @@ jobs:
         run: |
           python cleanbrowse.py --help
           python cleanbrowse.py list
+
+      - name: Unit tests (wipe/keep contract, leftover cleanup; no browser needed)
+        run: python -m unittest discover -s tests -v

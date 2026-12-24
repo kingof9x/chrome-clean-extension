@@ -57,6 +57,12 @@ built automatically by GitHub Actions.
 4. Run it. Everywhere the examples below say `python cleanbrowse.py`, use the binary
    name instead, e.g. `./cleanbrowse-macos setup --variant chrome`.
 
+> **Where the binary keeps your settings.** The binary stores `config.json` and
+> `templates/` in a per-user folder: `%APPDATA%\cleanbrowse` on Windows,
+> `~/Library/Application Support/cleanbrowse` on macOS, `~/.config/cleanbrowse` on
+> Linux. If a `config.json` or `templates/` folder sits next to the binary, that
+> folder is used instead (portable mode). `list` prints which folder is in use.
+
 > macOS Gatekeeper may still block an unsigned binary on first launch. If so:
 > right-click → Open once, or `System Settings → Privacy & Security → Open Anyway`.
 > The release binaries are unsigned (no Apple Developer / Windows code-signing cert).
@@ -139,6 +145,7 @@ note Chrome and ungoogled-chromium read **different** policy locations.
 cleanbrowse.py            the launcher (setup / run / list)
 config.example.json       copy to config.json to override exe paths, flags, template dirs
 policies/                 optional enterprise-policy hardening + install notes
+tests/                    browser-free unit tests (run in CI on all three OSes)
 .github/workflows/        CI (cross-OS validation) + Release (builds standalone binaries)
 .gitignore                keeps config.json and templates/ out of git
 ```
@@ -163,25 +170,26 @@ pyinstaller --onefile --name cleanbrowse cleanbrowse.py
 
 ## Testing checklist
 
-Run this before tagging a release, and re-run the **Core behaviour** and
-**Compatibility** sections on each OS you actually use. "Session" below means one
-`run` → browse → close cycle.
+Everything that can be checked without real accounts or a Windows/macOS machine
+was tested on Linux in a cloud run on 2026-12-24 and is now covered by the unit
+tests in CI (`python -m unittest discover -s tests -v`): template copy and scrub
+(cookies, history, localStorage, IndexedDB, service workers, open tabs and
+site-visit history are gone; extensions and their storage are kept), downloads
+surviving the wipe, `--keep`, crash and force-quit cleanup, `config.json`
+overrides, paths with spaces, extra browser flags after `--`, the enterprise
+policy file loading, and the Linux binary running without Python.
 
-### Core behaviour — the wipe/keep contract
+What is left needs real accounts, ungoogled-chromium, or a Windows/macOS machine.
+"Session" means one `run` → browse → close cycle.
 
-- [ ] `setup --variant chrome` opens the template; installed extensions and prefs persist after closing.
-- [ ] `setup --variant ungoogled` does the same for the ungoogled template.
-- [ ] `list` shows both variants and correctly reports template "ready" vs "no template yet".
-- [ ] After `run`, trusted extensions are present and enabled in the session.
-- [ ] Extension **settings** carry over between sessions (e.g. password-manager vault config, content-blocker filter lists).
-- [ ] Browsing data does **not** carry over: new session has no history, no cookies, no autofill, no open tabs from last time.
-- [ ] Logging into a site, closing, and reopening requires logging in again (cookies/site storage gone).
-- [ ] Downloads initiated in a session land in the real Downloads folder and survive the wipe (they're outside the temp profile).
-- [ ] On exit, the temp profile directory is actually deleted (check the OS temp dir for leftover `cleanbrowse-*` folders).
-- [ ] `run --keep` leaves the temp profile behind and prints its path (debug path works).
-- [ ] Force-quitting / crashing the browser doesn't leave a `cleanbrowse-*` temp profile lingering forever (note any that do).
+### Core behaviour
 
-### Compatibility — the things LibreWolf-style hardening usually breaks
+- [ ] `setup --variant ungoogled` opens the ungoogled template; installed extensions and prefs persist after closing.
+- [ ] A Web Store extension (e.g. your password manager or content blocker) is present, enabled and keeps its settings in a `run` session.
+- [ ] On Windows and macOS, closing the browser deletes the temp profile (no `cleanbrowse-*` folder left in the OS temp dir).
+- [ ] On Windows, closing the terminal window mid-session leaves a `cleanbrowse-*` folder that the next `run` removes (it prints "removed a leftover session").
+
+### Compatibility (needs real accounts)
 
 - [ ] **Streaming DRM:** Netflix/Spotify/Disney+ play video on the `chrome` variant (Widevine present).
 - [ ] ungoogled variant: confirm DRM behaviour (expected to fail until Widevine is added) and that the README matches reality.
@@ -194,25 +202,21 @@ Run this before tagging a release, and re-run the **Core behaviour** and
 
 ### Cross-platform
 
-- [ ] Browser auto-detection finds Chrome on Windows, macOS, and Linux without a `config.json`.
+- [ ] Browser auto-detection finds Chrome on Windows and macOS without a `config.json`.
 - [ ] Auto-detection finds (or gracefully fails with a clear message for) ungoogled-chromium, which usually needs an explicit `executable` path.
-- [ ] A `config.json` with custom `executable`, `flags`, and `template` paths is honoured.
-- [ ] Paths with spaces (e.g. macOS `/Applications/Google Chrome.app/...`) work.
 - [ ] Template built on one machine, used on the same machine — no "settings were reset" nag.
 
 ### Policy / fleet (optional feature)
 
-- [ ] `policies/managed_policy.json` installed to the correct per-OS location is reflected at `chrome://policy`.
-- [ ] Chrome vs ungoogled read their **different** policy locations correctly (both documented paths work).
+- [ ] On Windows (registry) and macOS (profile/defaults), the policy shows at `chrome://policy`.
+- [ ] ungoogled-chromium reads the `Chromium` policy location.
 - [ ] `ExtensionInstallForcelist` (when enabled) force-installs the listed extension by ID.
 - [ ] Policy hardening does not break DRM, bank, or Google login (re-run Compatibility with policy applied).
 
-### CI / release automation
+### Release binaries
 
-- [ ] CI workflow passes on all three OSes for the supported Python versions.
-- [ ] Pushing a `v*` tag builds all three binaries and attaches them to a GitHub Release.
-- [ ] Each downloaded binary runs `--help` and `list` on its OS **without Python installed**.
-- [ ] macOS/Linux binaries are executable after `chmod +x`; the Gatekeeper "open anyway" step is accurate.
+- [ ] The Windows and macOS binaries run `--help` and `list` **without Python installed**, and `list` shows the per-user config folder.
+- [ ] macOS: the Gatekeeper "open anyway" step is accurate.
 
 ## Caveats
 
@@ -225,7 +229,7 @@ Run this before tagging a release, and re-run the **Core behaviour** and
 ## Project status
 
 **Status:** Waiting on developer  
-**Waiting on:** Developer: run the testing checklist  
-**Notes:** Clean-session Chrome launcher. CI and release workflows are in place.  
-**Last updated:** 2026-11-02
+**Waiting on:** Developer: run the remaining testing checklist (real accounts, ungoogled-chromium, Windows/macOS)  
+**Notes:** Clean-session Chrome launcher. Everything testable without accounts was tested on Linux on 2026-12-24; the bugs it found are fixed.  
+**Last updated:** 2026-12-24
 

@@ -35,10 +35,43 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 APP_NAME = "cleanbrowse"
-SCRIPT_DIR = Path(__file__).resolve().parent
+
+
+def _app_dir() -> Path:
+    """Folder that holds config.json and templates/.
+
+    From source this is the script's folder. A PyInstaller --onefile binary runs
+    from a throwaway extraction folder that is deleted on exit, so using
+    __file__ there would lose every template. Frozen builds instead use the
+    folder next to the binary if config.json or templates/ is already there
+    (portable use), otherwise a per-user data folder.
+    """
+    if not getattr(sys, "frozen", False):
+        return Path(__file__).resolve().parent
+    exe_dir = Path(sys.executable).resolve().parent
+    if (exe_dir / "config.json").exists() or (exe_dir / "templates").is_dir():
+        return exe_dir
+    if sys.platform.startswith("win"):
+        base = Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming")
+    elif sys.platform == "darwin":
+        base = Path.home() / "Library" / "Application Support"
+    else:
+        base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    return base / "cleanbrowse"
+
+
+def _self_cmd() -> str:
+    """How the user invokes this program, for hints printed to the terminal."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).name
+    return f"python {Path(__file__).name}"
+
+
+SCRIPT_DIR = _app_dir()
 CONFIG_PATH = SCRIPT_DIR / "config.json"
 DEFAULT_TEMPLATES_DIR = SCRIPT_DIR / "templates"
 
@@ -74,7 +107,40 @@ SCRUB_PATHS = [
     "Default/AutofillStrikeDatabase",
     "Default/Download Service",
     "Default/data_reduction_proxy_leveldb",
+    # Newer Chrome layouts and other per-site stores found by testing a real
+    # profile (Chrome 159): without these, localStorage, open tabs and visited
+    # sites from the template leaked into every session.
+    "Default/LocalStorage", "Default/SessionStorage", "Default/Sessions_Encrypted",
+    "Default/annotated_page_contents_db",
+    "Default/Account Web Data", "Default/DIPS", "Default/Media History",
+    "Default/MediaDeviceSalts", "Default/Network Action Predictor",
+    "Default/Network Persistent State", "Default/Reporting and NEL",
+    "Default/Trust Tokens", "Default/Shared Dictionary", "Default/SharedStorage",
+    "Default/Site Characteristics Database", "Default/Platform Notifications",
+    "Default/BudgetDatabase", "Default/Conversions", "Default/PrivateAggregation",
+    "Default/heavy_ad_intervention_opt_out.db",
+    "segmentation_platform",  # profile-root UKM store with visited URLs
 ]
+
+# SQLite side files removed together with each SCRUB_PATHS entry.
+SCRUB_SUFFIXES = ("", "-journal", "-wal", "-shm")
+
+# Per-site *usage history* kept in Default/Preferences (which is copied so the
+# template's settings survive). Site permissions you chose on purpose (e.g.
+# "block notifications for X") are left alone; these only record which sites
+# were visited or engaged with.
+PREF_HISTORY_SETTINGS = [
+    "site_engagement", "media_engagement", "app_banner", "client_hints",
+    "formfill_metadata", "important_site_info", "cookie_controls_metadata",
+    "ssl_cert_decisions", "storage_access", "top_level_storage_access",
+    "notification_interactions", "permission_autoblocking_data",
+    "permission_autorevocation_data", "safe_browsing_url_check_data",
+    "password_protection", "intent_picker_auto_display",
+]
+
+# Marker files inside a working directory (outside the browser profile).
+PID_FILE = "cleanbrowse.pid"
+KEEP_FILE = "cleanbrowse.keep"
 
 # Compatibility-safe flags applied every run. Deliberately minimal: nothing here
 # breaks streaming DRM, bank fraud checks, or federated (Google) sign-in. Heavier
@@ -188,25 +254,141 @@ def _ignore(_dir, names):
     return [n for n in names if n in COPY_IGNORE]
 
 
+def _scrub_preferences(prefs: Path) -> None:
+    try:
+        data = json.loads(prefs.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    exc = data.get("profile", {}).get("content_settings", {}).get("exceptions")
+    if not isinstance(exc, dict):
+        return
+    changed = False
+    for key in PREF_HISTORY_SETTINGS:
+        if exc.get(key):
+            exc[key] = {}
+            changed = True
+    if changed:
+        prefs.write_text(json.dumps(data), encoding="utf-8")
+
+
 def build_working_profile(template: Path) -> Path:
     work = Path(tempfile.mkdtemp(prefix=f"{APP_NAME}-"))
+    _write_pids(work, os.getpid())
     profile = work / "profile"
     shutil.copytree(template, profile, ignore=_ignore, symlinks=True)
     for rel in SCRUB_PATHS:
-        p = profile / rel
-        if p.is_dir():
-            shutil.rmtree(p, ignore_errors=True)
-        elif p.exists():
-            try:
-                p.unlink()
-            except OSError:
-                pass
+        for suffix in SCRUB_SUFFIXES:
+            p = profile / (rel + suffix)
+            if p.is_dir() and not p.is_symlink():
+                shutil.rmtree(p, ignore_errors=True)
+            elif p.exists() or p.is_symlink():
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+    _scrub_preferences(profile / "Default" / "Preferences")
     return work  # caller launches against work/"profile", deletes work on exit
+
+
+# --------------------------------------------------------------------------- #
+# Leftover sessions (crash / force-quit / closed terminal)
+# --------------------------------------------------------------------------- #
+
+def _write_pids(work: Path, *pids) -> None:
+    try:
+        (work / PID_FILE).write_text(" ".join(str(p) for p in pids if p), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if sys.platform.startswith("win"):
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        handle = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return k32.GetLastError() == 5  # access denied => it exists
+        try:
+            code = ctypes.c_ulong()
+            k32.GetExitCodeProcess(handle, ctypes.byref(code))
+            return code.value == 259  # STILL_ACTIVE
+        finally:
+            k32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _in_use(work: Path) -> bool:
+    """True if a launcher or browser may still be using this working directory."""
+    try:
+        pids = [int(x) for x in (work / PID_FILE).read_text(encoding="utf-8").split()]
+    except (OSError, ValueError):
+        pids = None
+    if pids is None:
+        # No pid file: made by an older version. Only treat it as abandoned once
+        # it is clearly old.
+        try:
+            return time.time() - work.stat().st_mtime < 12 * 3600
+        except OSError:
+            return True
+    if any(_pid_alive(p) for p in pids):
+        return True
+    # Browser still running on its own (launcher was killed)? Chrome's lock says.
+    lock = work / "profile" / "SingletonLock"
+    if lock.is_symlink():  # macOS/Linux: points at "<hostname>-<pid>"
+        try:
+            if _pid_alive(int(os.readlink(lock).rsplit("-", 1)[1])):
+                return True
+        except (OSError, ValueError, IndexError):
+            return True
+    win_lock = work / "profile" / "lockfile"
+    if win_lock.exists():  # Windows: held open while the browser runs
+        try:
+            win_lock.unlink()
+        except OSError:
+            return True
+    return False
+
+
+def _remove(work: Path, tries: int = 5) -> bool:
+    """Delete a working directory, retrying while browser helpers exit."""
+    for i in range(tries):
+        shutil.rmtree(work, ignore_errors=True)
+        if not work.exists():
+            return True
+        time.sleep(1)
+    return False
+
+
+def sweep_leftovers() -> None:
+    """Delete working profiles left behind by sessions that never cleaned up."""
+    for work in Path(tempfile.gettempdir()).glob(f"{APP_NAME}-*"):
+        if not work.is_dir() or (work / KEEP_FILE).exists() or _in_use(work):
+            continue
+        if _remove(work, tries=1):
+            print(f"[{APP_NAME}] removed a leftover session from an earlier crash: {work}")
 
 
 # --------------------------------------------------------------------------- #
 # Commands
 # --------------------------------------------------------------------------- #
+
+class _Stop(Exception):
+    """Raised by the SIGTERM/SIGHUP handler so the session is still cleaned up."""
+
+
+def _raise_stop(_signum, _frame):
+    raise _Stop()
+
 
 def cmd_run(cfg, args):
     name, vcfg = pick_variant(cfg, args.variant)
@@ -214,27 +396,45 @@ def cmd_run(cfg, args):
     template = template_dir(vcfg, name)
     if not (template / "Default").exists() and not any(template.glob("*")):
         die(f"No template for '{name}' yet at:\n  {template}\n"
-            f"Run:  python {Path(__file__).name} setup --variant {name}")
+            f"Run:  {_self_cmd()} setup --variant {name}")
 
+    sweep_leftovers()
     work = build_working_profile(template)
     profile = work / "profile"
-    cmd = [exe, f"--user-data-dir={profile}", *BASE_FLAGS, *vcfg.get("flags", []), *args.extra]
+    # argparse keeps the "--" separator; passed on, Chrome would treat every
+    # flag after it as a URL to open.
+    extra = args.extra[1:] if args.extra[:1] == ["--"] else args.extra
+    cmd = [exe, f"--user-data-dir={profile}", *BASE_FLAGS, *vcfg.get("flags", []), *extra]
     print(f"[{APP_NAME}] {name}: launching clean session (extensions kept, browsing data wiped on exit)")
+
+    import signal
+    for sig in ("SIGTERM", "SIGHUP"):  # killed, or terminal window closed
+        if hasattr(signal, sig):
+            signal.signal(getattr(signal, sig), _raise_stop)
+
+    proc = None
     try:
         proc = subprocess.Popen(cmd)
+        _write_pids(work, os.getpid(), proc.pid)
         proc.wait()
-    except KeyboardInterrupt:
-        try:
-            proc.terminate()
-            proc.wait(timeout=10)
-        except Exception:
-            pass
+    except (KeyboardInterrupt, _Stop):
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=10)
+            except Exception:
+                proc.kill()
+    except OSError as e:
+        print(f"[{APP_NAME}] error: could not start the browser: {e}", file=sys.stderr)
     finally:
         if args.keep:
+            (work / KEEP_FILE).touch()
             print(f"[{APP_NAME}] --keep set; working profile left at: {work}")
-        else:
-            shutil.rmtree(work, ignore_errors=True)
+        elif _remove(work):
             print(f"[{APP_NAME}] session destroyed.")
+        else:
+            print(f"[{APP_NAME}] warning: could not fully delete {work}; "
+                  f"it will be removed on the next run.", file=sys.stderr)
 
 
 def cmd_setup(cfg, args):
@@ -249,12 +449,14 @@ def cmd_setup(cfg, args):
     print("      metrics/telemetry off, browser sign-in/sync off, Safe Browsing = Standard).")
     print("    - Do NOT sign into personal accounts here; that belongs in `run` sessions.")
     print("    Close the browser when done to freeze the template.\n")
-    cmd = [exe, f"--user-data-dir={template}", "--no-first-run", "--no-default-browser-check"]
+    cmd = [exe, f"--user-data-dir={template}", "--no-first-run", "--no-default-browser-check",
+           *vcfg.get("flags", [])]
     subprocess.Popen(cmd).wait()
-    print(f"[{APP_NAME}] template frozen. Use:  python {Path(__file__).name} run --variant {name}")
+    print(f"[{APP_NAME}] template frozen. Use:  {_self_cmd()} run --variant {name}")
 
 
 def cmd_list(cfg, _args):
+    print(f"config folder: {SCRIPT_DIR}")
     print(f"default variant: {cfg['default_variant']}\n")
     for name, vcfg in cfg["variants"].items():
         exe = vcfg.get("executable") or "(auto-detect)"
